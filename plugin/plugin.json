@@ -1,0 +1,41 @@
+{
+  "id": "riela.ippure",
+  "name": "IPPure 纯净度",
+  "titleAccent": "纯净度",
+  "author": "RielaMarcellis",
+  "version": "1.0.0",
+  "api": 1,
+  "runtime": "js",
+  "entry": "main.js",
+  "cover": "cover.png",
+  "owner": "status",
+  "capabilities": [
+    "status.page",
+    "status.canvas",
+    "island.pinned",
+    "timer",
+    "storage"
+  ],
+  "dataVersion": 1,
+  "permissions": {
+    "source.read": "loopback"
+  },
+  "settings": [],
+  "refreshSeconds": 60,
+  "statusLayout": {
+    "components": [
+      {
+        "type": "canvas"
+      },
+      {
+        "type": "alert"
+      }
+    ],
+    "style": {
+      "density": "compact",
+      "surface": "card",
+      "emphasis": "normal",
+      "icon": "cloud"
+    }
+  }
+}

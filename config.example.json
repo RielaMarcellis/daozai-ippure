@@ -1,0 +1,63 @@
+{
+  "schema_version": 2,
+  "port": 18766,
+  "clash_proxy": "http://127.0.0.1:7897",
+  "clash_controller": "http://127.0.0.1:9097",
+  "clash_secret": "",
+  "probe_exe_path": "",
+  "mask_ip": true,
+  "fallback_interval_sec": 180,
+  "clash_debounce_sec": 2.0,
+  "notice_source_id": "riela.ippure",
+  "ippure_url": "https://my.ippure.com/v1/info",
+  "probe_timeout_sec": 8.0,
+  "alert_window_sec": 60.0,
+  "targets": [
+    {
+      "id": "lighthouse",
+      "name": "灯塔",
+      "type": "probe_exe",
+      "enabled": true,
+      "pin_to_island": true,
+      "order": 0,
+      "proxy_url": "",
+      "exe_path": "dist/ippure-lighthouse-probe.exe",
+      "clash_bound": false
+    },
+    {
+      "id": "clash",
+      "name": "Clash",
+      "type": "proxy",
+      "enabled": true,
+      "pin_to_island": true,
+      "order": 1,
+      "proxy_url": "http://127.0.0.1:7897",
+      "exe_path": "",
+      "clash_bound": true
+    },
+    {
+      "id": "direct",
+      "name": "本机",
+      "type": "direct",
+      "enabled": true,
+      "pin_to_island": true,
+      "order": 2,
+      "proxy_url": "",
+      "exe_path": "",
+      "clash_bound": false
+    }
+  ],
+  "clash_auto_switch": {
+    "enabled": false,
+    "policy_group": "",
+    "score_threshold": 30,
+    "require_residential": false,
+    "whitelist_pattern": "",
+    "blacklist_pattern": "剩余流量|官网|到期|套餐|重置|订阅|Traffic|Expire|DIRECT|REJECT",
+    "max_probes_per_round": 5,
+    "probe_delay_seconds": 3.5,
+    "dirty_cooldown_minutes": 30.0,
+    "global_cooldown_minutes": 10.0,
+    "manual_grace_minutes": 5.0
+  }
+}
