@@ -1,6 +1,9 @@
-"""Unit tests for ClashAutoSwitcher: 4 guardrails, manual grace, dedup, and rollback."""
+"""Unit tests for ClashAutoSwitcher: 4 guardrails, manual grace, dedup, and stay-put."""
 
 from __future__ import annotations
+
+import tempfile
+from pathlib import Path
 
 from daozai_ippure.clash_switcher import ClashAutoSwitcher
 from daozai_ippure.config import AppConfig
@@ -78,7 +81,8 @@ def _make_config(**sw_overrides) -> AppConfig:
         "manual_grace_minutes": 5.0,
     }
     sw_defaults.update(sw_overrides)
-    return AppConfig(clash_auto_switch=ClashAutoSwitchConfig(**sw_defaults))
+    cfg_path = Path(tempfile.mkdtemp()) / "config.json"
+    return AppConfig(config_path=cfg_path, clash_auto_switch=ClashAutoSwitchConfig(**sw_defaults))
 
 
 def test_hit_and_stop_immediately_with_candidate_filtering():
@@ -114,16 +118,14 @@ def test_hit_and_stop_immediately_with_candidate_filtering():
     assert res.final_node == "JP-02"
     assert res.final_score == 12
     assert res.probed_count == 2
-    # Verified: JP-03 (40ms) tested first, then JP-02 (80ms) hit -> stopped! No blacklist/AUTO/timeout probed.
     assert selected == ["JP-03", "JP-02"]
     assert len(notice.calls) == 1
     assert "JP-02" in notice.calls[0]["title"]
-    # Dirty pool contains JP-01 (initial) and JP-03 (failed)
     dirty_names = {d["node"] for d in sw.get_dirty_pool()}
     assert dirty_names == {"JP-01", "JP-03"}
 
 
-def test_all_fail_rollback_to_lowest_score_and_max_5_probes():
+def test_all_fail_stay_put_when_original_reachable_and_max_5_probes():
     now = [1000.0]
     selected: list[str] = []
     notice = _FakeNoticeClient()
@@ -150,13 +152,13 @@ def test_all_fail_rollback_to_lowest_score_and_max_5_probes():
     assert res.ok is False
     assert res.status == "rollback"
     assert res.probed_count == 5
-    # JP-07 (6th candidate) must NOT be probed; rolled back to JP-02 (lowest score 42)
+    # JP-07 (6th candidate) must NOT be probed; strict conservative policy stays on JP-01
     assert "JP-07" not in selected
-    assert selected[-1] == "JP-02"
-    assert res.final_node == "JP-02"
-    assert res.final_score == 42
+    assert selected[-1] == "JP-01"
+    assert res.final_node == "JP-01"
+    assert res.final_score == 88
     assert len(notice.calls) == 1
-    assert "回滚" in notice.calls[0]["title"]
+    assert "维持原节点" in notice.calls[0]["title"]
 
 
 def test_429_circuit_breaker_aborts_immediately():
@@ -210,30 +212,24 @@ def test_dirty_30m_cooldown_global_10m_cooldown_and_manual_5m_grace():
         sleeper=lambda _s: None,
     )
 
-    # 1. Manual switch starts 5-minute grace period -> auto optimize skipped
     sw.record_manual_switch()
     r_grace = sw.optimize(manual=False)
     assert r_grace.status == "skipped"
     assert "宽限期" in r_grace.message
 
-    # After 5 minutes (300s) -> auto optimize allowed
     now[0] += 301.0
     sw.mark_dirty("JP-03", "score=80", 80)
     r_auto = sw.optimize(manual=False)
     assert r_auto.status == "hit"
-    # JP-03 was in dirty pool -> skipped, selected JP-02 instead
     assert r_auto.final_node == "JP-02"
 
-    # 2. Global 10-minute cooldown blocks second auto run
     now[0] += 120.0
     r_cd = sw.optimize(manual=False)
     assert r_cd.status == "skipped"
     assert "全局冷却" in r_cd.message
 
-    # Manual trigger bypasses global cooldown
     r_man = sw.optimize(manual=True)
     assert r_man.status == "hit"
 
-    # 3. Clear dirty pool restores JP-03 immediately
     assert sw.clear_dirty_pool() >= 1
     assert sw.get_dirty_pool() == []

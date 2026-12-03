@@ -137,8 +137,13 @@ class IPPureMonitor:
             return
         self._apply_outcome(targets[0], outcome, suppressed_alert=True)
 
-    def _on_clash_manual_switch(self, _changes: dict[str, tuple[str, str]]) -> None:
-        # User manually switched node in Clash -> start manual grace period, still re-probe after 2s debounce
+    def _on_clash_manual_switch(self, changes: dict[str, tuple[str, str]]) -> None:
+        # Ignore probe_policy_group changes to prevent self-triggering manual grace or backoff reset
+        probe_group = (self.config.clash_auto_switch.probe_policy_group or "").strip()
+        if changes and probe_group:
+            effective = {g: v for g, v in changes.items() if g != probe_group}
+            if not effective:
+                return
         self.clash_switcher.record_manual_switch()
         for target in self._clash_bound_targets():
             self.probe_route(target.id, respect_backoff=True, allow_auto_optimize=False)
@@ -282,8 +287,26 @@ class IPPureMonitor:
         )
         return list_policy_groups(payload)
 
+    def _cached_primary_clash_outcome(self) -> ProbeOutcome | None:
+        targets = self._clash_bound_targets()
+        if not targets:
+            return None
+        with self._lock:
+            st = self._states.get(targets[0].id)
+            if st is None:
+                return None
+            if st.reachable and st.last_reading is not None:
+                return ProbeOutcome(kind="ok", reading=st.last_reading, latency_ms=st.last_latency_ms)
+            if not st.reachable and st.last_attempt_at is not None:
+                return ProbeOutcome(kind="unreachable", error=st.last_error or "unreachable")
+        return None
+
     def trigger_manual_optimize(self) -> OptimizeResult:
-        return self.clash_switcher.optimize(manual=True)
+        initial = self._cached_primary_clash_outcome()
+        return self.clash_switcher.optimize(manual=True, initial_outcome=initial)
+
+    def get_switch_history(self, limit: int = 50) -> list[dict[str, Any]]:
+        return self.clash_switcher.get_history(limit=limit)
 
     def get_snapshot(self) -> dict[str, Any]:
         """Return pure in-memory cached snapshot (zero external I/O) with local HH:MM time."""

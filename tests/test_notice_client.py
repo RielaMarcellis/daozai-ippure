@@ -41,7 +41,7 @@ def _start_tcp_mock(reply: dict[str, object]):
 
 def test_notice_client_missing_credentials(tmp_path: Path):
     client = DaozaiNoticeClient(
-        source_id="riela.ippure",
+        source_id="yuki.ippure",
         cred_path=tmp_path / "missing.json",
     )
     assert client.is_authorized() is False
@@ -52,7 +52,7 @@ def test_notice_client_missing_credentials(tmp_path: Path):
 
 
 def test_notice_client_tcp_notify_and_reread(tmp_path: Path):
-    cred_file = tmp_path / "riela.ippure.json"
+    cred_file = tmp_path / "yuki.ippure.json"
     port, received, thread = _start_tcp_mock({"ok": True, "delivered": True})
 
     cred_file.write_text(
@@ -61,14 +61,14 @@ def test_notice_client_tcp_notify_and_reread(tmp_path: Path):
                 "version": 1,
                 "host": "127.0.0.1",
                 "port": port,
-                "source": "riela.ippure",
+                "source": "yuki.ippure",
                 "token": "tok-abc-123",
             }
         ),
         encoding="utf-8",
     )
 
-    client = DaozaiNoticeClient(source_id="riela.ippure", cred_path=cred_file)
+    client = DaozaiNoticeClient(source_id="yuki.ippure", cred_path=cred_file)
     assert client.is_authorized() is True
     resp = client.notify(
         notice_id="ippure-1",
@@ -82,7 +82,7 @@ def test_notice_client_tcp_notify_and_reread(tmp_path: Path):
     assert len(received) == 1
     msg = received[0]
     assert msg["version"] == 1
-    assert msg["source"] == "riela.ippure"
+    assert msg["source"] == "yuki.ippure"
     assert msg["token"] == "tok-abc-123"
     assert msg["method"] == "notify"
     assert msg["id"] == "ippure-1"

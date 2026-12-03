@@ -13,6 +13,7 @@ from .config_migration import (
     ClashAutoSwitchConfig,
     TargetConfig,
     normalize_targets,
+    validate_clash_auto_switch_payload,
     validate_target,
 )
 from .monitor import IPPureMonitor
@@ -121,7 +122,8 @@ class IPPureRequestHandler(BaseHTTPRequestHandler):
         return data
 
     def do_GET(self) -> None:  # noqa: N802
-        path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
         mon = self.server.monitor
 
         if path == "/":
@@ -151,6 +153,15 @@ class IPPureRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/clash/status":
             self._send_json(200, {"ok": True, "clash": mon.clash_switcher.get_status()})
+            return
+        if path == "/api/clash/history":
+            qs = urllib.parse.parse_qs(parsed.query)
+            raw_limit = (qs.get("limit") or ["50"])[0]
+            try:
+                limit = max(1, min(500, int(raw_limit)))
+            except ValueError:
+                limit = 50
+            self._send_json(200, {"ok": True, "history": mon.get_switch_history(limit=limit)})
             return
         self._send_json(404, {"ok": False, "error": "not_found", "path": path})
 
@@ -287,8 +298,12 @@ class IPPureRequestHandler(BaseHTTPRequestHandler):
             if "clash_debounce_sec" in body:
                 new_cfg.clash_debounce_sec = max(0.0, float(body["clash_debounce_sec"]))
             if "clash_auto_switch" in body and isinstance(body["clash_auto_switch"], dict):
+                patch = dict(body["clash_auto_switch"])
                 merged_sw = new_cfg.clash_auto_switch.to_dict()
-                merged_sw.update(body["clash_auto_switch"])
+                if "score_threshold" in patch and "target_threshold" not in patch:
+                    patch["target_threshold"] = patch["score_threshold"]
+                merged_sw.update(patch)
+                validate_clash_auto_switch_payload(merged_sw)
                 new_cfg.clash_auto_switch = ClashAutoSwitchConfig.from_dict(merged_sw)
             if "targets" in body and isinstance(body["targets"], list):
                 parsed = [

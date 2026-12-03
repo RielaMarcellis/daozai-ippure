@@ -8,7 +8,7 @@
   "mask_ip": true,
   "fallback_interval_sec": 180,
   "clash_debounce_sec": 2.0,
-  "notice_source_id": "riela.ippure",
+  "notice_source_id": "yuki.ippure",
   "ippure_url": "https://my.ippure.com/v1/info",
   "probe_timeout_sec": 8.0,
   "alert_window_sec": 60.0,

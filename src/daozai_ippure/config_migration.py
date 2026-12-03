@@ -1,17 +1,24 @@
-"""v2 schema dataclasses, target validation, and lossless v1 -> v2 config migration."""
+"""v2/v3 schema dataclasses, target validation, and lossless config migration."""
 
 from __future__ import annotations
 
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from typing import Any
 
 SCHEMA_VERSION = 2
 VALID_TARGET_TYPES = ("direct", "proxy", "probe_exe")
+VALID_PROXY_SCHEMES = ("http://", "https://", "socks5://", "socks5h://")
 DEFAULT_CLASH_BLACKLIST = (
     r"剩余流量|官网|到期|套餐|重置|订阅|Traffic|Expire|DIRECT|REJECT"
 )
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+
+
+def is_valid_proxy_url(url: str) -> bool:
+    """Return True if url starts with an allowed HTTP/HTTPS/SOCKS5 proxy scheme."""
+    low = (url or "").strip().lower()
+    return any(low.startswith(prefix) for prefix in VALID_PROXY_SCHEMES)
 
 
 @dataclass
@@ -53,7 +60,13 @@ class TargetConfig:
 class ClashAutoSwitchConfig:
     enabled: bool = False
     policy_group: str = ""
-    score_threshold: int = 30
+    score_threshold: int = 40
+    trigger_threshold: int = 50
+    target_threshold: int = 40
+    min_score_improvement: int = 5
+    max_auto_switches_per_day: int = 2
+    probe_policy_group: str = ""
+    probe_proxy_url: str = ""
     require_residential: bool = False
     whitelist_pattern: str = ""
     blacklist_pattern: str = DEFAULT_CLASH_BLACKLIST
@@ -63,17 +76,53 @@ class ClashAutoSwitchConfig:
     global_cooldown_minutes: float = 10.0
     manual_grace_minutes: float = 5.0
 
+    def __post_init__(self) -> None:
+        if self.score_threshold != 40 and self.target_threshold == 40:
+            self.target_threshold = self.score_threshold
+        self.target_threshold = max(0, min(100, int(self.target_threshold)))
+        self.trigger_threshold = max(0, min(100, int(self.trigger_threshold)))
+        if self.trigger_threshold < self.target_threshold:
+            self.trigger_threshold = self.target_threshold
+        self.score_threshold = self.target_threshold
+        self.min_score_improvement = max(0, min(100, int(self.min_score_improvement)))
+        self.max_auto_switches_per_day = max(0, min(50, int(self.max_auto_switches_per_day)))
+        self.probe_policy_group = str(self.probe_policy_group or "").strip()
+        self.probe_proxy_url = str(self.probe_proxy_url or "").strip()
+
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        data["score_threshold"] = self.target_threshold
+        return data
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> "ClashAutoSwitchConfig":
         if not isinstance(raw, dict):
             return cls()
+        if raw.get("target_threshold") is not None:
+            target = max(0, min(100, int(raw["target_threshold"])))
+        else:
+            target = max(0, min(100, int(raw.get("score_threshold", 40))))
+
+        if raw.get("trigger_threshold") is not None:
+            trigger = max(0, min(100, int(raw["trigger_threshold"])))
+        else:
+            trigger = max(50, min(100, target + 10))
+        trigger = max(trigger, target)
+
         return cls(
             enabled=bool(raw.get("enabled", False)),
             policy_group=str(raw.get("policy_group") or "").strip(),
-            score_threshold=max(0, min(100, int(raw.get("score_threshold", 30)))),
+            score_threshold=target,
+            trigger_threshold=trigger,
+            target_threshold=target,
+            min_score_improvement=max(
+                0, min(100, int(raw.get("min_score_improvement", 5)))
+            ),
+            max_auto_switches_per_day=max(
+                0, min(50, int(raw.get("max_auto_switches_per_day", 2)))
+            ),
+            probe_policy_group=str(raw.get("probe_policy_group") or "").strip(),
+            probe_proxy_url=str(raw.get("probe_proxy_url") or "").strip(),
             require_residential=bool(raw.get("require_residential", False)),
             whitelist_pattern=str(raw.get("whitelist_pattern") or "").strip(),
             blacklist_pattern=str(
@@ -92,6 +141,38 @@ class ClashAutoSwitchConfig:
             manual_grace_minutes=max(
                 0.0, min(1440.0, float(raw.get("manual_grace_minutes", 5.0)))
             ),
+        )
+
+
+def validate_clash_auto_switch_payload(raw: dict[str, Any]) -> None:
+    """Strictly validate user-submitted clash_auto_switch config before saving."""
+    if not isinstance(raw, dict):
+        raise ValueError("clash_auto_switch must be an object")
+
+    target_raw = raw.get("target_threshold")
+    if target_raw is None:
+        target_raw = raw.get("score_threshold", 40)
+    target = int(target_raw)
+    if not (0 <= target <= 100):
+        raise ValueError("target_threshold must be between 0 and 100")
+
+    trigger_raw = raw.get("trigger_threshold")
+    if trigger_raw is not None:
+        trigger = int(trigger_raw)
+        if not (0 <= trigger <= 100):
+            raise ValueError("trigger_threshold must be between 0 and 100")
+        if trigger < target:
+            raise ValueError("trigger_threshold must be >= target_threshold")
+
+    if raw.get("max_auto_switches_per_day") is not None:
+        daily = int(raw["max_auto_switches_per_day"])
+        if not (0 <= daily <= 50):
+            raise ValueError("max_auto_switches_per_day must be between 0 and 50")
+
+    probe_url = str(raw.get("probe_proxy_url") or "").strip()
+    if probe_url and not is_valid_proxy_url(probe_url):
+        raise ValueError(
+            "probe_proxy_url must start with http://, https://, socks5://, or socks5h://"
         )
 
 
@@ -164,17 +245,10 @@ def validate_target(target: TargetConfig) -> None:
         raise ValueError(f"Invalid target id: {target.id}")
     if target.type not in VALID_TARGET_TYPES:
         raise ValueError(f"Unsupported target type: {target.type}")
-    if target.type == "proxy":
-        url = target.proxy_url.strip().lower()
-        if not (
-            url.startswith("http://")
-            or url.startswith("https://")
-            or url.startswith("socks5://")
-            or url.startswith("socks5h://")
-        ):
-            raise ValueError(
-                "proxy target requires proxy_url starting with http://, https://, socks5://, or socks5h://"
-            )
+    if target.type == "proxy" and not is_valid_proxy_url(target.proxy_url):
+        raise ValueError(
+            "proxy target requires proxy_url starting with http://, https://, socks5://, or socks5h://"
+        )
     if target.type == "probe_exe" and not target.exe_path.strip():
         raise ValueError("probe_exe target requires exe_path")
 

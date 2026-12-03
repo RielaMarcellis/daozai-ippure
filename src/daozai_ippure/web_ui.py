@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from .clash_verge_script import render_clash_verge_guide_html, render_history_card_html
+
 
 def render_console_html(port: int = 18766) -> str:
     """Return self-contained offline HTML+CSS+Vanilla JS console page."""
+    verge_guide = render_clash_verge_guide_html()
+    history_card = render_history_card_html()
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -52,6 +56,8 @@ h2 {{ margin:0 0 12px; font-size:15px; display:flex; justify-content:space-betwe
   display:inline-block; padding:1px 7px; border-radius:99px; font-size:11px;
   background:rgba(148,163,184,.15); color:var(--muted); margin-right:4px;
 }}
+.tag-dual {{ background:rgba(52,211,153,.18); color:var(--green); }}
+.tag-fallback {{ background:rgba(251,191,36,.18); color:var(--yellow); }}
 table {{ width:100%; border-collapse:collapse; font-size:13px; }}
 th,td {{ text-align:left; padding:8px 6px; border-bottom:1px solid var(--border); }}
 th {{ color:var(--muted); font-weight:600; }}
@@ -130,7 +136,7 @@ button.sm {{ padding:3px 8px; font-size:12px; }}
 
   <section class="card">
     <h2>
-      <span>3. Clash 自动切换纯净 IP 引擎</span>
+      <span>3. Clash 自动切换纯净 IP 引擎 <span id="channelBadge" class="tag">检测中</span></span>
       <div class="actions">
         <button class="sm" onclick="loadClashGroups()">读取 Clash 策略组</button>
         <button class="primary sm" id="btnOptimize" onclick="runOptimize()">立即优选纯净节点</button>
@@ -144,8 +150,12 @@ button.sm {{ padding:3px 8px; font-size:12px; }}
           <option value="">-- 点击右上角读取 --</option>
         </select>
       </label>
-      <label>策略组名（可手填）<input type="text" id="swGroup" placeholder="如 Proxy / 节点选择" /></label>
-      <label>风险分阈值 (0-100)<input type="number" id="swThreshold" min="0" max="100" value="30" /></label>
+      <label>生产策略组名（可手填）<input type="text" id="swGroup" placeholder="如 Proxy / Proxy" /></label>
+      <label>触发重选阈值 (&gt;此分才动)<input type="number" id="swTrigger" min="0" max="100" value="50" /></label>
+      <label>达标停止阈值 (&lt;=此分才切)<input type="number" id="swTarget" min="0" max="100" value="40" /></label>
+      <label>每日自动切换上限 (0=不限)<input type="number" id="swMaxDaily" min="0" max="50" value="2" /></label>
+      <label>独立探测策略组 (可选)<input type="text" id="swProbeGroup" placeholder="如 IPPure-Probe" /></label>
+      <label>独立探测代理地址 (可选)<input type="text" id="swProbeProxy" placeholder="http://127.0.0.1:17897" /></label>
       <label>手动切换宽限期 (分钟)<input type="number" id="swGrace" min="0" max="1440" value="5" /></label>
       <label>全局冷却 (分钟)<input type="number" id="swGlobalCd" min="0" max="1440" value="10" /></label>
       <label>脏节点冷却 (分钟)<input type="number" id="swDirtyCd" min="0" max="1440" value="30" /></label>
@@ -158,6 +168,7 @@ button.sm {{ padding:3px 8px; font-size:12px; }}
       <button class="primary" onclick="saveClashConfig()">保存 Clash 与全局配置</button>
       <span class="muted" id="optStatus"></span>
     </div>
+    {verge_guide}
   </section>
 
   <section class="card">
@@ -171,6 +182,8 @@ button.sm {{ padding:3px 8px; font-size:12px; }}
       <tbody id="dirtyBody"></tbody>
     </table>
   </section>
+
+{history_card}
 </div>
 <div class="toast" id="toast"></div>
 <script>
@@ -251,7 +264,11 @@ function renderConfig(cfg) {{
   document.getElementById("swEnabled").checked = !!sw.enabled;
   document.getElementById("swResidential").checked = !!sw.require_residential;
   document.getElementById("swGroup").value = sw.policy_group || "";
-  document.getElementById("swThreshold").value = sw.score_threshold ?? 30;
+  document.getElementById("swTrigger").value = sw.trigger_threshold ?? 50;
+  document.getElementById("swTarget").value = sw.target_threshold ?? sw.score_threshold ?? 40;
+  document.getElementById("swMaxDaily").value = sw.max_auto_switches_per_day ?? 2;
+  document.getElementById("swProbeGroup").value = sw.probe_policy_group || "";
+  document.getElementById("swProbeProxy").value = sw.probe_proxy_url || "";
   document.getElementById("swGrace").value = sw.manual_grace_minutes ?? 5;
   document.getElementById("swGlobalCd").value = sw.global_cooldown_minutes ?? 10;
   document.getElementById("swDirtyCd").value = sw.dirty_cooldown_minutes ?? 30;
@@ -261,8 +278,19 @@ function renderConfig(cfg) {{
 }}
 
 function renderClashStatus(st) {{
+  const badge = document.getElementById("channelBadge");
+  if (st.channel_mode === "dual") {{
+    badge.textContent = "双通道零打扰";
+    badge.className = "tag tag-dual";
+  }} else {{
+    badge.textContent = "单组回退" + (st.channel_fallback_reason ? `（${{st.channel_fallback_reason}}）` : "");
+    badge.className = "tag tag-fallback";
+  }}
+  const bo = st.saturation_backoff_remaining_sec || 0;
+  const maxD = st.max_auto_switches_per_day ?? 2;
+  const dailyTxt = maxD > 0 ? `${{st.daily_auto_switches_used || 0}}/${{maxD}}次` : `${{st.daily_auto_switches_used || 0}}次(不限)`;
   document.getElementById("cooldownMeta").textContent =
-    `全局冷却剩余 ${{st.global_cooldown_remaining_sec}}s · 手动切换宽限期剩余 ${{st.manual_grace_remaining_sec}}s` +
+    `今日自动切换 ${{dailyTxt}} · 全局冷却剩余 ${{st.global_cooldown_remaining_sec}}s · 饱和退避剩余 ${{bo}}s (阶梯 ${{st.saturation_backoff_step || 0}}) · 手动宽限剩余 ${{st.manual_grace_remaining_sec}}s` +
     (st.last_result ? ` · 最近优选：${{st.last_result.message}}` : "");
   const rows = st.dirty_pool || [];
   document.getElementById("dirtyBody").innerHTML = rows.length
@@ -270,18 +298,44 @@ function renderClashStatus(st) {{
     : `<tr><td colspan="4" class="muted">当前冷却池为空</td></tr>`;
 }}
 
+function renderHistory(items) {{
+  const body = document.getElementById("historyBody");
+  body.innerHTML = (items && items.length)
+    ? items.map(h => {{
+        const modeTxt = h.channel_mode === "dual" ? "双通道" : (h.channel_mode === "single_fallback" ? "单组回退" : (h.channel_mode || "--"));
+        const nodeMove = h.from_node || h.to_node ? `${{h.from_node || "--"}} → ${{h.to_node || "--"}}` : "--";
+        const scMove = (h.from_score !== null && h.from_score !== undefined) || (h.to_score !== null && h.to_score !== undefined)
+          ? `${{h.from_score ?? "--"}} → ${{h.to_score ?? "--"}}` : "--";
+        const reason = h.backoff_minutes ? `${{h.reason || ""}} (${{h.backoff_minutes}}m)` : (h.reason || "--");
+        return `<tr><td class="muted">${{esc(h.time_local || "--")}}</td><td>${{esc(modeTxt)}}</td><td>${{esc(h.event)}}</td><td>${{esc(nodeMove)}}</td><td>${{esc(scMove)}}</td><td class="muted">${{esc(reason)}}</td></tr>`;
+      }}).join("")
+    : `<tr><td colspan="6" class="muted">暂无切换记录</td></tr>`;
+}}
+
 async function refreshAll() {{
   try {{
-    const [snap, cfgRes, clRes] = await Promise.all([
+    const [snap, cfgRes, clRes, histRes] = await Promise.all([
       api("/api/daozai/snapshot"),
       api("/api/config"),
       api("/api/clash/status"),
+      api("/api/clash/history?limit=30"),
     ]);
     renderSnapshot(snap);
     renderConfig(cfgRes.config);
     renderClashStatus(clRes.clash);
+    renderHistory(histRes.history || []);
   }} catch (e) {{
     toast("加载失败：" + e.message);
+  }}
+}}
+
+async function copyVergeScript() {{
+  const txt = document.getElementById("vergeScriptBox").textContent || "";
+  try {{
+    await navigator.clipboard.writeText(txt);
+    toast("已复制 Clash Verge Rev 全局扩展脚本");
+  }} catch (_e) {{
+    toast("复制失败，请手动选中代码框内容复制");
   }}
 }}
 
@@ -334,6 +388,7 @@ async function moveTarget(idx, delta) {{
 }}
 
 async function saveClashConfig() {{
+  const targetVal = Number(document.getElementById("swTarget").value);
   const payload = {{
     mask_ip: document.getElementById("maskIpToggle").checked,
     clash_controller: document.getElementById("clashController").value.trim(),
@@ -342,7 +397,12 @@ async function saveClashConfig() {{
       enabled: document.getElementById("swEnabled").checked,
       require_residential: document.getElementById("swResidential").checked,
       policy_group: document.getElementById("swGroup").value.trim(),
-      score_threshold: Number(document.getElementById("swThreshold").value),
+      score_threshold: targetVal,
+      trigger_threshold: Number(document.getElementById("swTrigger").value),
+      target_threshold: targetVal,
+      max_auto_switches_per_day: Number(document.getElementById("swMaxDaily").value),
+      probe_policy_group: document.getElementById("swProbeGroup").value.trim(),
+      probe_proxy_url: document.getElementById("swProbeProxy").value.trim(),
       manual_grace_minutes: Number(document.getElementById("swGrace").value),
       global_cooldown_minutes: Number(document.getElementById("swGlobalCd").value),
       dirty_cooldown_minutes: Number(document.getElementById("swDirtyCd").value),

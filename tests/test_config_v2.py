@@ -32,7 +32,7 @@ def test_v1_to_v2_lossless_migration_and_backup(tmp_path: Path):
         "mask_ip": False,
         "fallback_interval_sec": 240,
         "clash_debounce_sec": 3.0,
-        "notice_source_id": "riela.ippure",
+        "notice_source_id": "yuki.ippure",
     }
     cfg_file.write_text(json.dumps(v1_payload), encoding="utf-8")
 

@@ -4,6 +4,7 @@ const path = require("node:path");
 const { performance } = require("node:perf_hooks");
 
 const plugin = require("../plugin/main.js");
+const mijiaPlugin = require("../../plugin/main.js");
 const manifest = JSON.parse(
   fs.readFileSync(path.join(__dirname, "../plugin/plugin.json"), "utf8"),
 );
@@ -68,7 +69,7 @@ function runTests() {
   }
 
   test("manifest keeps Daozai SDK v1 constraints (icon=cloud, refreshSeconds=60)", () => {
-    assert.equal(manifest.id, "riela.ippure");
+    assert.equal(manifest.id, "yuki.ippure");
     assert.equal(manifest.refreshSeconds, 60);
     assert.equal(manifest.statusLayout.style.icon, "cloud");
     const compTypes = manifest.statusLayout.components.map((c) => c.type);
@@ -167,6 +168,24 @@ function runTests() {
     assert.equal(out.status.state, "offline");
     const texts = out.canvas.nodes.filter((n) => n.text).map((n) => n.text).join("\n");
     assert.ok(texts.includes("http://127.0.0.1:18766/api/daozai/snapshot"));
+  });
+
+  test("mijia plugin/main.js consumes updated_at_local directly", () => {
+    const mijiaSnap = {
+      ok: true,
+      observed_at: 1795921200,
+      updated_at: "2026-11-30T03:00:00Z",
+      updated_at_local: "19:58",
+      pinned: { text: "24°C · 50%" },
+      header: { climate: { temp: "24°C", hum: "50%" }, status: { on_count: 1 } },
+      tiles: [],
+    };
+    assert.equal(mijiaPlugin.formatClock(mijiaSnap), "19:58");
+    const out = mijiaPlugin.refresh({
+      source: { status: "ready", text: JSON.stringify(mijiaSnap) },
+    });
+    const texts = out.canvas.nodes.filter((n) => n.text).map((n) => n.text).join("\n");
+    assert.ok(texts.includes("更新 19:58"), "mijia footer must render updated_at_local");
   });
 
   console.log(`\nAll ${passed} QuickJS plugin tests passed!`);

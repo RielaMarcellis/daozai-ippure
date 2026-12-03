@@ -1,108 +1,42 @@
-"""Clash auto-switch pure IP engine with 4 anti-rate-limit/anti-flap guardrails."""
+"""Clash auto-switch pure IP engine with hysteresis, daily quota, dual-channel probing & log."""
 
 from __future__ import annotations
 
-import json
-import re
 import threading
 import time
-import urllib.parse
-import urllib.request
-from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
+from .clash_policy import (
+    NON_LEAF_PROXY_TYPES,
+    DailySwitchQuota,
+    DirtyNodeEntry,
+    OptimizeResult,
+    SaturationBackoffState,
+    filter_and_rank_candidates,
+    is_outcome_passing_target,
+    put_clash_proxy_selection,
+    resolve_channel_mode,
+    should_fallback_on_unreachable,
+    should_trigger_auto_hysteresis,
+)
 from .clash_watcher import fetch_clash_proxies
-from .config import AppConfig
+from .config import AppConfig, default_user_config_path
 from .notice_client import DaozaiNoticeClient
-from .probes import ProbeOutcome
+from .probes import ProbeOutcome, probe_proxy
+from .switch_history import SwitchHistoryStore
 
-NON_LEAF_PROXY_TYPES = {
-    "Selector",
-    "URLTest",
-    "Fallback",
-    "LoadBalance",
-    "Relay",
-    "Direct",
-    "Reject",
-    "Compatible",
-    "Pass",
-}
-
-
-def put_clash_proxy_selection(
-    controller_url: str,
-    group_name: str,
-    node_name: str,
-    secret: str = "",
-    timeout_sec: float = 3.0,
-) -> None:
-    """PUT <controller_url>/proxies/<group> with {"name": node_name} on loopback."""
-    encoded_group = urllib.parse.quote(group_name, safe="")
-    url = f"{controller_url.rstrip('/')}/proxies/{encoded_group}"
-    body = json.dumps({"name": node_name}, ensure_ascii=False).encode("utf-8")
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if secret:
-        headers["Authorization"] = f"Bearer {secret}"
-    req = urllib.request.Request(url, data=body, headers=headers, method="PUT")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=timeout_sec) as resp:
-        resp.read(4096)
-
-
-def _compile_pattern(pattern: str) -> re.Pattern[str] | None:
-    text = (pattern or "").strip()
-    if not text:
-        return None
-    try:
-        return re.compile(text, re.IGNORECASE)
-    except re.error:
-        return re.compile(re.escape(text), re.IGNORECASE)
-
-
-def _latest_delay(node_info: dict[str, Any]) -> int | None:
-    history = node_info.get("history")
-    if not isinstance(history, list) or not history:
-        return None
-    last = history[-1]
-    if isinstance(last, dict) and isinstance(last.get("delay"), (int, float)):
-        return int(last["delay"])
-    return None
-
-
-@dataclass
-class DirtyNodeEntry:
-    node: str
-    reason: str
-    score: int | None
-    marked_at: float
-    expires_at: float
-
-
-@dataclass
-class OptimizeResult:
-    ok: bool
-    status: str  # "hit" | "rollback" | "rate_limited" | "skipped" | "no_candidates" | "error"
-    final_node: str = ""
-    final_score: int | None = None
-    final_outcome: ProbeOutcome | None = None
-    probed_count: int = 0
-    message: str = ""
-    details: list[dict[str, Any]] = field(default_factory=list)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "ok": self.ok,
-            "status": self.status,
-            "final_node": self.final_node,
-            "final_score": self.final_score,
-            "probed_count": self.probed_count,
-            "message": self.message,
-            "details": self.details,
-        }
+__all__ = [
+    "ClashAutoSwitcher",
+    "DirtyNodeEntry",
+    "NON_LEAF_PROXY_TYPES",
+    "OptimizeResult",
+    "put_clash_proxy_selection",
+]
 
 
 class ClashAutoSwitcher:
-    """Scoped single-group Clash pure-IP optimizer with cooldowns and rollback."""
+    """Clash pure-IP optimizer with hysteresis, daily cap, backoff, dual-channel probing & log."""
 
     def __init__(
         self,
@@ -110,6 +44,8 @@ class ClashAutoSwitcher:
         probe_clash_fn: Callable[[], ProbeOutcome],
         notice_client: DaozaiNoticeClient,
         *,
+        probe_proxy_fn: Callable[[str], ProbeOutcome] | None = None,
+        history_store: SwitchHistoryStore | None = None,
         fetcher: Callable[[str, str, float], dict[str, Any]] = fetch_clash_proxies,
         selector: Callable[[str, str, str, str, float], None] = put_clash_proxy_selection,
         clock: Callable[[], float] = time.monotonic,
@@ -120,6 +56,7 @@ class ClashAutoSwitcher:
     ) -> None:
         self.config = config
         self._probe_clash_fn = probe_clash_fn
+        self._probe_proxy_fn = probe_proxy_fn or self._default_probe_proxy
         self.notice_client = notice_client
         self._fetcher = fetcher
         self._selector = selector
@@ -137,39 +74,86 @@ class ClashAutoSwitcher:
         self._manual_grace_until: float | None = None
         self._last_result: dict[str, Any] | None = None
         self._seq = 0
+        self._backoff = SaturationBackoffState()
+        self._daily_quota = DailySwitchQuota()
+        self._channel_mode, self._channel_fallback_reason = resolve_channel_mode(
+            config.clash_auto_switch, None
+        )
+        if history_store is not None:
+            self.history_store = history_store
+        else:
+            base_dir = (
+                config.config_path.parent
+                if config.config_path is not None
+                else default_user_config_path().parent
+            )
+            self.history_store = SwitchHistoryStore(
+                Path(base_dir) / "switch_history.jsonl", wall_clock=wall_clock
+            )
+        self._daily_quota.hydrate_from_history(self.history_store.recent(limit=100), wall_clock())
+
+    def _default_probe_proxy(self, proxy_url: str) -> ProbeOutcome:
+        return probe_proxy(
+            self.config.ippure_url, proxy_url, timeout_sec=self.config.probe_timeout_sec
+        )
+
+    def _log_event(self, event: str, **kwargs: Any) -> None:
+        sec = (self.config.clash_secret or "").strip()
+        self.history_store.append(event, secrets=(sec,) if sec else (), **kwargs)
 
     @property
     def is_optimizing(self) -> bool:
         with self._lock:
             return self._is_optimizing
 
+    def reset_saturation_backoff(self, reason: str) -> bool:
+        with self._lock:
+            cleared = self._backoff.reset()
+            mode = self._channel_mode
+        if cleared:
+            self._log_event("backoff_reset", channel_mode=mode, reason=reason)
+        return cleared
+
     def update_config(self, config: AppConfig) -> None:
         with self._lock:
             self.config = config
+            self._channel_mode, self._channel_fallback_reason = resolve_channel_mode(
+                config.clash_auto_switch, None
+            )
+        self.reset_saturation_backoff("config_updated")
 
     def record_manual_switch(self) -> None:
-        """Start manual-switch grace period so auto-optimizer won't fight the user."""
+        """Start manual-switch grace period and reset saturation backoff."""
         with self._lock:
             grace_sec = self.config.clash_auto_switch.manual_grace_minutes * 60.0
             if grace_sec > 0:
                 self._manual_grace_until = self.clock() + grace_sec
+        self.reset_saturation_backoff("manual_switch")
 
     def in_manual_grace(self) -> bool:
         with self._lock:
-            if self._manual_grace_until is None:
-                return False
-            return self.clock() < self._manual_grace_until
+            return self._manual_grace_until is not None and self.clock() < self._manual_grace_until
 
     def in_global_cooldown(self) -> bool:
         with self._lock:
             if self._last_auto_run_at is None:
                 return False
-            cd = self.config.clash_auto_switch.global_cooldown_minutes * 60.0
-            return (self.clock() - self._last_auto_run_at) < cd
+            return (self.clock() - self._last_auto_run_at) < (
+                self.config.clash_auto_switch.global_cooldown_minutes * 60.0
+            )
+
+    def in_saturation_backoff(self) -> bool:
+        with self._lock:
+            return self._backoff.is_active(self.clock())
+
+    def is_daily_quota_exhausted(self) -> bool:
+        with self._lock:
+            return self._daily_quota.is_exhausted(
+                self.wall_clock(), self.config.clash_auto_switch.max_auto_switches_per_day
+            )
 
     def _prune_dirty_locked(self, now: float) -> None:
-        expired = [k for k, v in self._dirty_pool.items() if now >= v.expires_at]
-        for k in expired:
+        for k in [k for k, v in self._dirty_pool.items() if now >= v.expires_at]:
             self._dirty_pool.pop(k, None)
 
     def mark_dirty(self, node: str, reason: str, score: int | None) -> None:
@@ -181,11 +165,7 @@ class ClashAutoSwitcher:
             if ttl <= 0:
                 return
             self._dirty_pool[node] = DirtyNodeEntry(
-                node=node,
-                reason=reason,
-                score=score,
-                marked_at=now,
-                expires_at=now + ttl,
+                node=node, reason=reason, score=score, marked_at=now, expires_at=now + ttl
             )
 
     def clear_dirty_pool(self) -> int:
@@ -208,23 +188,40 @@ class ClashAutoSwitcher:
                 for e in sorted(self._dirty_pool.values(), key=lambda x: x.expires_at)
             ]
 
+    def get_history(self, limit: int = 50) -> list[dict[str, Any]]:
+        return self.history_store.recent(limit=limit)
+
     def get_status(self) -> dict[str, Any]:
         now = self.clock()
+        now_wall = self.wall_clock()
         with self._lock:
             self._prune_dirty_locked(now)
-            cd_rem = 0
-            if self._last_auto_run_at is not None:
-                cd_total = self.config.clash_auto_switch.global_cooldown_minutes * 60.0
-                cd_rem = max(0, int(round(cd_total - (now - self._last_auto_run_at))))
-            grace_rem = 0
-            if self._manual_grace_until is not None:
-                grace_rem = max(0, int(round(self._manual_grace_until - now)))
+            sw = self.config.clash_auto_switch
+            cd_rem = (
+                max(0, int(round(sw.global_cooldown_minutes * 60.0 - (now - self._last_auto_run_at))))
+                if self._last_auto_run_at is not None
+                else 0
+            )
+            grace_rem = (
+                max(0, int(round(self._manual_grace_until - now)))
+                if self._manual_grace_until is not None
+                else 0
+            )
             return {
-                "enabled": self.config.clash_auto_switch.enabled,
-                "policy_group": self.config.clash_auto_switch.policy_group,
+                "enabled": sw.enabled,
+                "policy_group": sw.policy_group,
+                "probe_policy_group": sw.probe_policy_group,
+                "channel_mode": self._channel_mode,
+                "channel_fallback_reason": self._channel_fallback_reason,
+                "trigger_threshold": sw.trigger_threshold,
+                "target_threshold": sw.target_threshold,
+                "max_auto_switches_per_day": sw.max_auto_switches_per_day,
+                "daily_auto_switches_used": self._daily_quota.today_count(now_wall),
                 "is_optimizing": self._is_optimizing,
                 "global_cooldown_remaining_sec": cd_rem,
                 "manual_grace_remaining_sec": grace_rem,
+                "saturation_backoff_step": self._backoff.step,
+                "saturation_backoff_remaining_sec": self._backoff.remaining_sec(now),
                 "dirty_pool": [
                     {
                         "node": e.node,
@@ -238,94 +235,63 @@ class ClashAutoSwitcher:
             }
 
     def is_outcome_passing(self, outcome: ProbeOutcome) -> bool:
-        if outcome.kind != "ok" or outcome.reading is None:
-            return False
-        sw = self.config.clash_auto_switch
-        if outcome.reading.fraud_score > sw.score_threshold:
-            return False
-        if sw.require_residential and outcome.reading.is_residential is not True:
-            return False
-        return True
+        return is_outcome_passing_target(outcome, self.config.clash_auto_switch)
 
     def should_trigger_auto(self, outcome: ProbeOutcome) -> bool:
-        sw = self.config.clash_auto_switch
-        if not sw.enabled or not sw.policy_group:
-            return False
-        if outcome.kind == "rate_limited":
-            return False
-        if outcome.kind == "unreachable":
-            return True
-        return not self.is_outcome_passing(outcome)
+        return should_trigger_auto_hysteresis(outcome, self.config.clash_auto_switch)
 
     def select_candidates(
-        self,
-        proxies_payload: dict[str, Any],
-        group_name: str,
-        current_node: str,
+        self, proxies_payload: dict[str, Any], group_name: str, current_node: str
     ) -> list[str]:
-        proxies = proxies_payload.get("proxies")
-        if not isinstance(proxies, dict):
-            return []
-        group_info = proxies.get(group_name)
-        if not isinstance(group_info, dict):
-            return []
-        all_names = group_info.get("all")
-        if not isinstance(all_names, list):
-            return []
-
-        sw = self.config.clash_auto_switch
-        wl = _compile_pattern(sw.whitelist_pattern)
-        bl = _compile_pattern(sw.blacklist_pattern)
-
         now = self.clock()
         with self._lock:
             self._prune_dirty_locked(now)
             dirty_names = set(self._dirty_pool.keys())
+        return filter_and_rank_candidates(
+            proxies_payload, group_name, current_node, self.config.clash_auto_switch, dirty_names
+        )
 
-        scored: list[tuple[int, int, str]] = []
-        for idx, raw_name in enumerate(all_names):
-            name = str(raw_name)
-            if not name or name == current_node or name in dirty_names:
-                continue
-            if bl and bl.search(name):
-                continue
-            if wl and not wl.search(name):
-                continue
-
-            info = proxies.get(name)
-            if isinstance(info, dict):
-                ptype = str(info.get("type") or "")
-                if ptype in NON_LEAF_PROXY_TYPES:
-                    continue
-                delay = _latest_delay(info)
-                if delay is not None and delay <= 0:
-                    # Explicitly timed out in Clash delay test
-                    continue
-                rank = delay if delay is not None else 999999
-            else:
-                rank = 999999
-            scored.append((rank, idx, name))
-
-        scored.sort(key=lambda item: (item[0], item[1]))
-        return [item[2] for item in scored]
+    def _confirm_group_selection(self, group_name: str, expected_node: str) -> bool:
+        cfg = self.config
+        for attempt in range(3):
+            try:
+                payload = self._fetcher(cfg.clash_controller, cfg.clash_secret, 3.0)
+                proxies = payload.get("proxies")
+                if isinstance(proxies, dict):
+                    ginfo = proxies.get(group_name)
+                    if isinstance(ginfo, dict) and str(ginfo.get("now") or "") == expected_node:
+                        return True
+            except Exception:
+                pass
+            if attempt < 2:
+                self.sleeper(0.15)
+        return False
 
     def optimize(
-        self,
-        *,
-        manual: bool = False,
-        initial_outcome: ProbeOutcome | None = None,
+        self, *, manual: bool = False, initial_outcome: ProbeOutcome | None = None
     ) -> OptimizeResult:
-        """Run one pure-IP optimization round with all 4 guardrails."""
+        """Run one pure-IP optimization round with hysteresis, daily cap, backoff & dual-channel."""
         sw = self.config.clash_auto_switch
         if not sw.policy_group:
             return OptimizeResult(ok=False, status="skipped", message="未配置 Clash 策略组")
 
-        if not manual:
+        is_unreachable = initial_outcome is not None and initial_outcome.kind == "unreachable"
+        if manual:
+            self.reset_saturation_backoff("manual_optimize")
+        else:
             if not sw.enabled:
                 return OptimizeResult(ok=False, status="skipped", message="自动优选未开启")
+            if is_unreachable:
+                self.reset_saturation_backoff("target_unreachable")
+            elif self.is_daily_quota_exhausted():
+                used = self._daily_quota.today_count(self.wall_clock())
+                msg = f"今日自动切换已达上限（{used}/{sw.max_auto_switches_per_day} 次），跳过自动优选"
+                return OptimizeResult(ok=False, status="skipped", message=msg)
             if self.in_manual_grace():
                 return OptimizeResult(ok=False, status="skipped", message="手动切换宽限期内，跳过自动优选")
-            if self.in_global_cooldown():
+            if self.in_saturation_backoff():
+                return OptimizeResult(ok=False, status="skipped", message="饱和退避期内，跳过自动优选")
+            if not is_unreachable and self.in_global_cooldown():
                 return OptimizeResult(ok=False, status="skipped", message="全局冷却期内，跳过自动优选")
 
         if not self._run_lock.acquire(blocking=False):
@@ -333,7 +299,6 @@ class ClashAutoSwitcher:
 
         with self._lock:
             self._is_optimizing = True
-
         try:
             return self._execute_round(manual=manual, initial_outcome=initial_outcome)
         finally:
@@ -346,11 +311,23 @@ class ClashAutoSwitcher:
                     pass
             self._run_lock.release()
 
+    def _enter_saturation_backoff(self, mode: str, node: str, score: int | None, reason: str) -> int:
+        with self._lock:
+            minutes = self._backoff.enter(self.clock(), self.wall_clock())
+        self._log_event(
+            "backoff_entered",
+            channel_mode=mode,
+            from_node=node,
+            to_node=node,
+            from_score=score,
+            to_score=score,
+            reason=reason,
+            backoff_minutes=minutes,
+        )
+        return minutes
+
     def _execute_round(
-        self,
-        *,
-        manual: bool,
-        initial_outcome: ProbeOutcome | None,
+        self, *, manual: bool, initial_outcome: ProbeOutcome | None
     ) -> OptimizeResult:
         cfg = self.config
         sw = cfg.clash_auto_switch
@@ -370,29 +347,45 @@ class ClashAutoSwitcher:
             self._record_result(res)
             return res
 
+        mode, fallback_reason = resolve_channel_mode(sw, proxies_payload)
+        with self._lock:
+            self._channel_mode = mode
+            self._channel_fallback_reason = fallback_reason
+        is_dual = mode == "dual"
+        probe_group = sw.probe_policy_group if is_dual else group
+
         original_node = str(group_info.get("now") or "")
-        best_node = original_node
-        best_outcome: ProbeOutcome | None = None
+        orig_score = (
+            initial_outcome.reading.fraud_score
+            if initial_outcome and initial_outcome.kind == "ok" and initial_outcome.reading
+            else None
+        )
+        self._log_event(
+            "optimize_trigger",
+            channel_mode=mode,
+            from_node=original_node,
+            from_score=orig_score,
+            reason="manual" if manual else (initial_outcome.kind if initial_outcome else "auto"),
+        )
+
         if initial_outcome is not None and initial_outcome.kind == "ok" and initial_outcome.reading:
-            best_outcome = initial_outcome
             if not self.is_outcome_passing(initial_outcome) and original_node:
-                self.mark_dirty(
-                    original_node,
-                    f"score={initial_outcome.reading.fraud_score}",
-                    initial_outcome.reading.fraud_score,
-                )
+                self.mark_dirty(original_node, f"score={orig_score}", orig_score)
         elif initial_outcome is not None and initial_outcome.kind == "unreachable" and original_node:
             self.mark_dirty(original_node, initial_outcome.error or "unreachable", None)
 
-        candidates = self.select_candidates(proxies_payload, group, original_node)
+        candidates = self.select_candidates(proxies_payload, probe_group, original_node)
         if not candidates:
             res = OptimizeResult(
-                ok=False,
-                status="no_candidates",
-                final_node=original_node,
-                final_score=best_outcome.reading.fraud_score if best_outcome and best_outcome.reading else None,
-                message="无可用候选节点（可能均在冷却池或被黑白名单过滤）",
+                ok=False, status="no_candidates", final_node=original_node, final_score=orig_score,
+                channel_mode=mode, message="无可用候选节点（可能均在冷却池或被黑白名单过滤）",
             )
+            self._log_event(
+                "stay_put", channel_mode=mode, from_node=original_node, to_node=original_node,
+                from_score=orig_score, to_score=orig_score, reason="no_candidates", probed_count=0,
+            )
+            if not manual:
+                self._enter_saturation_backoff(mode, original_node, orig_score, "no_candidates")
             self._record_result(res)
             return res
 
@@ -400,100 +393,150 @@ class ClashAutoSwitcher:
             with self._lock:
                 self._last_auto_run_at = self.clock()
 
-        max_probes = sw.max_probes_per_round
         details: list[dict[str, Any]] = []
         probed = 0
         current_selected = original_node
+        best_cand_node = ""
+        best_cand_outcome: ProbeOutcome | None = None
 
-        for node in candidates[:max_probes]:
+        for node in candidates[: sw.max_probes_per_round]:
             try:
-                self._selector(cfg.clash_controller, group, node, cfg.clash_secret, 3.0)
-                current_selected = node
+                self._selector(cfg.clash_controller, probe_group, node, cfg.clash_secret, 3.0)
+                if not is_dual:
+                    current_selected = node
             except Exception as exc:
                 details.append({"node": node, "status": "select_failed", "error": str(exc)})
+                continue
+
+            if is_dual and not self._confirm_group_selection(probe_group, node):
+                details.append({"node": node, "status": "confirm_failed"})
                 continue
 
             if sw.probe_delay_seconds > 0:
                 self.sleeper(sw.probe_delay_seconds)
 
-            outcome = self._probe_clash_fn()
+            outcome = self._probe_proxy_fn(sw.probe_proxy_url) if is_dual else self._probe_clash_fn()
             probed += 1
 
             if outcome.kind == "rate_limited":
                 details.append({"node": node, "status": "rate_limited", "error": outcome.error})
-                msg = f"Clash 优选遇限流（429/拦截）已熔断中止，当前保留 {current_selected}"
+                final_n = original_node if is_dual else current_selected
                 res = OptimizeResult(
-                    ok=False,
-                    status="rate_limited",
-                    final_node=current_selected,
-                    final_score=best_outcome.reading.fraud_score if best_outcome and best_outcome.reading else None,
-                    final_outcome=outcome,
-                    probed_count=probed,
-                    message=msg,
-                    details=details,
+                    ok=False, status="rate_limited", final_node=final_n, final_score=orig_score,
+                    final_outcome=outcome, probed_count=probed, channel_mode=mode,
+                    message=f"Clash 优选遇限流（429/拦截）已熔断中止，当前保留 {final_n}", details=details,
+                )
+                self._log_event(
+                    "rate_limited", channel_mode=mode, from_node=original_node, to_node=final_n,
+                    from_score=orig_score, reason=outcome.error or "rate_limited", probed_count=probed,
                 )
                 self._finish_round(res, send_notice=True)
                 return res
 
             if outcome.kind == "ok" and outcome.reading is not None:
                 sc = outcome.reading.fraud_score
-                details.append(
-                    {
-                        "node": node,
-                        "status": "ok",
-                        "score": sc,
-                        "is_residential": outcome.reading.is_residential,
-                    }
-                )
+                details.append({"node": node, "status": "ok", "score": sc, "is_residential": outcome.reading.is_residential})
                 if self.is_outcome_passing(outcome):
-                    msg = f"Clash 已优选切换至 {node}（风险分 {sc}）"
+                    if is_dual:
+                        self._selector(cfg.clash_controller, group, node, cfg.clash_secret, 3.0)
+                    self.reset_saturation_backoff("target_hit")
+                    is_unreach = initial_outcome is not None and initial_outcome.kind == "unreachable"
+                    if not manual and not is_unreach:
+                        with self._lock:
+                            self._daily_quota.record_switch(self.wall_clock())
+                    if manual:
+                        reason_tag = f"manual_hit<={sw.target_threshold}"
+                    elif is_unreach:
+                        reason_tag = f"unreachable_hit<={sw.target_threshold}"
+                    else:
+                        reason_tag = f"hit_target<={sw.target_threshold}"
                     res = OptimizeResult(
-                        ok=True,
-                        status="hit",
-                        final_node=node,
-                        final_score=sc,
-                        final_outcome=outcome,
-                        probed_count=probed,
-                        message=msg,
-                        details=details,
+                        ok=True, status="hit", final_node=node, final_score=sc,
+                        final_outcome=outcome, probed_count=probed, channel_mode=mode,
+                        message=f"Clash 已优选切换至 {node}（风险分 {sc}）", details=details,
+                    )
+                    self._log_event(
+                        "switch_applied", channel_mode=mode, from_node=original_node, to_node=node,
+                        from_score=orig_score, to_score=sc, reason=reason_tag, probed_count=probed,
                     )
                     self._finish_round(res, send_notice=True)
                     return res
 
-                reason = f"score={sc}" if sc > sw.score_threshold else "non_residential"
-                self.mark_dirty(node, reason, sc)
-                if (
-                    best_outcome is None
-                    or best_outcome.reading is None
-                    or sc < best_outcome.reading.fraud_score
-                ):
-                    best_node = node
-                    best_outcome = outcome
+                self.mark_dirty(node, f"score={sc}" if sc > sw.target_threshold else "non_residential", sc)
+                if best_cand_outcome is None or best_cand_outcome.reading is None or sc < best_cand_outcome.reading.fraud_score:
+                    best_cand_node, best_cand_outcome = node, outcome
             else:
                 details.append({"node": node, "status": "unreachable", "error": outcome.error})
                 self.mark_dirty(node, outcome.error or "unreachable", None)
 
-        # Exhausted round without a passing node -> rollback to lowest-score reachable node
-        if best_node and best_node != current_selected:
+        return self._conclude_no_target_hit(
+            manual=manual, is_dual=is_dual, mode=mode, group=group, original_node=original_node,
+            orig_score=orig_score, initial_outcome=initial_outcome, current_selected=current_selected,
+            best_cand_node=best_cand_node, best_cand_outcome=best_cand_outcome, probed=probed, details=details,
+        )
+
+    def _conclude_no_target_hit(
+        self, *, manual: bool, is_dual: bool, mode: str, group: str, original_node: str,
+        orig_score: int | None, initial_outcome: ProbeOutcome | None, current_selected: str,
+        best_cand_node: str, best_cand_outcome: ProbeOutcome | None, probed: int, details: list[dict[str, Any]],
+    ) -> OptimizeResult:
+        cfg = self.config
+        sw = cfg.clash_auto_switch
+        cand_score = best_cand_outcome.reading.fraud_score if best_cand_outcome and best_cand_outcome.reading else None
+        self._log_event(
+            "probe_summary", channel_mode=mode, from_node=original_node,
+            to_node=best_cand_node or original_node, from_score=orig_score,
+            to_score=cand_score if cand_score is not None else orig_score,
+            reason=f"probed={probed}, no_node<={sw.target_threshold}", probed_count=probed,
+        )
+
+        # Strict conservative policy: only fallback to non-target node when original is unreachable
+        if best_cand_node and should_fallback_on_unreachable(initial_outcome, best_cand_outcome, sw):
+            if is_dual or best_cand_node != current_selected:
+                try:
+                    self._selector(cfg.clash_controller, group, best_cand_node, cfg.clash_secret, 3.0)
+                    current_selected = best_cand_node
+                except Exception:
+                    pass
+            else:
+                current_selected = best_cand_node
+            score_str = f"风险分 {cand_score}" if cand_score is not None else "暂无有效分数"
+            res = OptimizeResult(
+                ok=False, status="rollback", final_node=current_selected, final_score=cand_score,
+                final_outcome=best_cand_outcome, probed_count=probed, channel_mode=mode,
+                message=f"原节点不可达，试探 {probed} 个节点均未达标，已保底切换至 {current_selected}（{score_str}）", details=details,
+            )
+            self._log_event(
+                "switch_applied", channel_mode=mode, from_node=original_node, to_node=current_selected,
+                from_score=orig_score, to_score=cand_score, reason="unreachable_fallback", probed_count=probed,
+            )
+            self._finish_round(res, send_notice=True)
+            return res
+
+        # Otherwise stay put on original node (0 production switch in dual mode; rollback in single)
+        if not is_dual and original_node and current_selected != original_node:
             try:
-                self._selector(cfg.clash_controller, group, best_node, cfg.clash_secret, 3.0)
-                current_selected = best_node
+                self._selector(cfg.clash_controller, group, original_node, cfg.clash_secret, 3.0)
+                current_selected = original_node
             except Exception:
                 pass
-
-        best_score = best_outcome.reading.fraud_score if best_outcome and best_outcome.reading else None
-        score_str = f"风险分 {best_score}" if best_score is not None else "暂无有效分数"
-        msg = f"Clash 试探 {probed} 个节点均未达标，已回滚至最优节点 {current_selected}（{score_str}）"
+        final_node = original_node if is_dual else current_selected
+        score_str = f"风险分 {orig_score}" if orig_score is not None else "暂无有效分数"
+        stay_reason = f"no_node<={sw.target_threshold}"
+        if sw.require_residential and cand_score is not None and cand_score <= sw.target_threshold:
+            stay_reason = "non_residential_only"
         res = OptimizeResult(
-            ok=False,
-            status="rollback",
-            final_node=current_selected,
-            final_score=best_score,
-            final_outcome=best_outcome,
-            probed_count=probed,
-            message=msg,
+            ok=False, status="rollback", final_node=final_node, final_score=orig_score,
+            final_outcome=initial_outcome, probed_count=probed, channel_mode=mode,
+            message=f"Clash 试探 {probed} 个节点未发现 <={sw.target_threshold} 干净节点，维持原节点 {final_node}（{score_str}）",
             details=details,
         )
+        self._log_event(
+            "stay_put", channel_mode=mode, from_node=original_node, to_node=final_node,
+            from_score=orig_score, to_score=orig_score, reason=stay_reason, probed_count=probed,
+        )
+        if not manual:
+            self._enter_saturation_backoff(mode, final_node, orig_score, "pool_saturated")
         self._finish_round(res, send_notice=True)
         return res
 
@@ -511,9 +554,8 @@ class ClashAutoSwitcher:
         if send_notice:
             self._seq += 1
             notice_id = f"ippure-clash-opt-{int(self.wall_clock())}-{self._seq}"
-            title = res.message[:120]
-            md = f"- 结果：{res.message}\n- 本轮试探：{res.probed_count} 个节点"
+            md = f"- 结果：{res.message}\n- 本轮试探：{res.probed_count} 个节点（{res.channel_mode}）"
             try:
-                self.notice_client.notify(notice_id=notice_id, title=title, markdown=md)
+                self.notice_client.notify(notice_id=notice_id, title=res.message[:120], markdown=md)
             except Exception:
                 pass
